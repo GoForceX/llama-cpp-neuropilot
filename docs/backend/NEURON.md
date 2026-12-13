@@ -244,6 +244,12 @@ Numbers are the best of several runs because the device clock is noisy.
 Compilation of 8 filters of 2048x2048 with a cold cache took 8821 ms with one
 compile thread and 3172 ms with six.
 
+Fusing two filters that share the input into one network, the gate and up pair
+of a feed forward block, runs 1.55x to 1.8x faster than two networks when the
+staging buffers are bound on every call. With the binding cache that advantage
+disappears: 79 to 83 t/s against 70 to 88 t/s on TinyLlama pp512, and the
+perplexity is 6.7221 against 6.6446. The fused path is not enabled.
+
 A graph with 14 matrix multiplications over two layers, k=n=2048 and m=2048,
 took 578 ms with one execution thread and 278 ms with two.
 
@@ -298,11 +304,17 @@ The adapter exports the NNAPI extension entry points
 its strings list extension operators such as `MTKEXT_SOFTMAX`,
 `MTKEXT_BATCH_MATMUL` and `MTKEXT_CONV_2D`.
 
-None of them could be reached. `NeuronModel_getExtensionOperationType` answers
-with an error for `MTKEXT_SOFTMAX` and `MTKEXT_BATCH_MATMUL` for every one of the
-9227 identifier shaped strings in the library, used as the extension name, so
-the extension table is either keyed by a name that never appears in the binary
-or only registered by the vendor delegate.
+The public NeuroPilot documentation explains why they are out of reach: the
+`MTKEXT_` operators are TFLite custom operators emitted by MediaTek's converter,
+not NNAPI extension operations, and they only run through the TFLite path with
+`NeuronDelegate` from NeuroPilot 5.0 onwards. `NeuronModel_getExtensionOperationType`
+answers with an error for `MTKEXT_SOFTMAX` and `MTKEXT_BATCH_MATMUL` for every one
+of the 9227 identifier shaped strings in the library, which matches that reading.
+
+The same documentation describes "post-training dynamic quantization": weights
+are quantized ahead of time and the activation range is taken from the current
+batch. That is what the INT8 path here does since the per batch scaling was
+added.
 
 Attention therefore stays on the CPU. That bounds the speedup: the backend owns
 about 40% of a 512 token prefill of TinyLlama-1.1B and the rest is CPU work,
