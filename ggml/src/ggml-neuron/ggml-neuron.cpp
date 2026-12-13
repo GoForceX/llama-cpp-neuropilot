@@ -53,6 +53,7 @@ struct neuron_config {
     int io_threads = 2;
     int exec_threads = 2;
     bool tile_heuristic = true;
+    int64_t tile_cap = 1024;
     size_t compile_budget = 1u << 30;
     std::string cache_dir;
 };
@@ -188,6 +189,7 @@ static neuron_config load_config() {
     config.io_threads = (int) std::min<int64_t>(env_int("GGML_NEURON_IO_THREADS", 2), 8);
     config.exec_threads = (int) std::min<int64_t>(env_int("GGML_NEURON_EXEC_THREADS", 2), 8);
     config.tile_heuristic = !env_is_set("GGML_NEURON_NO_TILE_HEURISTIC");
+    config.tile_cap = env_int("GGML_NEURON_TILE_CAP", 1024);
     config.compile_budget = (size_t) env_int("GGML_NEURON_COMPILE_BUDGET_MB", 1024) << 20;
     config.cache_dir = default_cache_dir();
     if (config.cache_dir.empty()) {
@@ -331,7 +333,7 @@ struct io_pool {
 // 2048. Keep the cap for the measured slow regime.
 static int64_t bucket_cap(const neuron_config & cfg, int64_t k, int64_t n) {
     if (cfg.tile_heuristic && k >= 4096 && n >= 4096 && n < 2 * k) {
-        return 1024;
+        return cfg.tile_cap;
     }
     return cfg.max_m;
 }

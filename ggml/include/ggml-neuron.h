@@ -26,6 +26,7 @@ extern "C" {
 //   GGML_NEURON_IO_THREADS      helpers for activation conversion (default: 2)
 //   GGML_NEURON_EXEC_THREADS    concurrent MDLA executions (default: 2)
 //   GGML_NEURON_NO_TILE_HEURISTIC  keep the full bucket for square-ish large filters
+//   GGML_NEURON_TILE_CAP        bucket cap for those filters (default: 1024)
 //   GGML_DISABLE_NEURON         disable static registration
 
 GGML_BACKEND_API ggml_backend_reg_t ggml_backend_neuron_reg(void);

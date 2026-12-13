@@ -101,7 +101,10 @@ Measured on MT6899:
 | 4096x11008 | 164 ms per 1024 rows | 156 ms per 2048 rows |
 
 The planner caps those square-ish filters at 1024 and keeps 2048 elsewhere.
-`GGML_NEURON_NO_TILE_HEURISTIC=1` disables the cap.
+Measured alternatives on a 4096x4096 filter with 2048 rows: cap 1024 gives
+86 ms, 1536 gives 84 to 90 ms, 768 gives 101 ms, no cap gives 127 ms.
+`GGML_NEURON_TILE_CAP` changes the cap and `GGML_NEURON_NO_TILE_HEURISTIC=1`
+disables it.
 
 Each execution worker owns one input and one output staging buffer, so buffers
 are shared across weights instead of being copied per compiled graph. The
@@ -191,6 +194,7 @@ GGML_NEURON_COMPILE_BUDGET_MB  temporary memory for compilations, default 1024
 GGML_NEURON_IO_THREADS         helpers for activation conversion, default 2
 GGML_NEURON_EXEC_THREADS       concurrent MDLA executions, default 2
 GGML_NEURON_NO_TILE_HEURISTIC  keep the full bucket for square-ish large filters
+GGML_NEURON_TILE_CAP           bucket cap for those filters, default 1024
 GGML_DISABLE_NEURON            disable static registration
 ```
 
