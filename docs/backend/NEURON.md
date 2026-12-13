@@ -1,0 +1,232 @@
+# MediaTek NeuroPilot backend
+
+This backend runs 2D `GGML_OP_MUL_MAT` nodes on the MediaTek MDLA through the
+NeuroPilot adapter. It loads the adapter with `dlopen`, so the build does not
+need NeuroPilot headers or libraries.
+
+Prefill matrices are compiled as 1x1 `CONV_2D` graphs. Decode matrices with
+fewer than 16 rows are not claimed by the backend and stay on CPU or Vulkan.
+The input and output layouts are kept row-major:
+
+```text
+input  [1, 1, M, K]  (NHWC)
+filter [N, 1, 1, K]
+bias   [N]
+output [1, 1, M, N]  (NHWC)
+```
+
+This layout uses the same row-major order as `ggml_mul_mat(src0[K, N],
+src1[K, M]) -> dst[N, M]`, so activations and results need no transpose.
+
+## Build
+
+Static registration:
+
+```sh
+cmake -B build -DGGML_NEURON=ON
+cmake --build build --target llama-app
+```
+
+Dynamic backend loading:
+
+```sh
+cmake -B build -DGGML_NEURON=ON -DGGML_BACKEND_DL=ON
+cmake --build build --target llama-app
+```
+
+The backend builds on Android and Linux. On Android, build from native Termux.
+
+## Runtime
+
+The backend tries `libneuronusdk_adapter.9.mtk.so`, then
+`libneuronusdk_adapter.mtk.so`, then `libneuronusdk_adapter.so`. Set
+`GGML_NEURON_LIBRARY` to override the name or path.
+
+If no adapter can be loaded, the device stays registered but claims no
+operations, so the rest of llama.cpp still runs on the CPU.
+
+Select the backend explicitly:
+
+```sh
+llama-app -m model.gguf -dev Neuron
+```
+
+Decode steps automatically return to the CPU or Vulkan because `M < 16` is
+rejected by `supports_op()`.
+
+## Execution model
+
+Every MDLA execution streams the whole filter again, so splitting a batch into
+several small executions multiplies filter traffic. Measured on MT6899, one
+2048x2048 filter applied to 2048 rows:
+
+```text
+16 executions of M=128     84.8 ms
+ 8 executions of M=256     38.1 ms
+ 4 executions of M=512     34.8 ms
+ 2 executions of M=1024    27.2 ms
+ 1 execution  of M=2048    21.7 ms
+```
+
+The backend therefore keeps a bucket ladder
+
+```text
+32, 64, 96, 128, 192, 256, 384, 512, 768, 1024, 1536, 2048, 3072, 4096
+```
+
+and picks the smallest bucket that still holds all rows of the batch. Rows
+after the batch are zero-padded, which is much cheaper than a second filter
+stream. Batches above `GGML_NEURON_MAX_M` are sliced, and the tail uses the same
+rule.
+
+A bucket also has to fit the staging limit `GGML_NEURON_IO_LIMIT_MB`, which caps
+`bucket * k * 2` and `bucket * n * 2`. Filters with a very large `n`, such as
+the output projection, therefore use a smaller bucket or stay on the CPU.
+
+A batch of 4096 rows runs in one execution instead of two 2048 executions. On
+MT6899 that is 1.1x faster for 2048x2048 filters and about 2.4x for 4096x4096
+filters, because the cost grows sublinear with the row count. A bucket of 8192
+was measured too and is slower than two 4096 executions, so the ladder stops at
+4096.
+
+The runtime does not scale smoothly across shapes. For square-ish filters with
+`k >= 4096` and `n` below `2 * k`, a bucket of 2048 costs 1.7x to 2x more per
+row than a bucket of 1024, while wide filters such as 4096x11008 prefer 2048.
+Measured on MT6899:
+
+| filter | bucket 1024 | bucket 2048 |
+| --- | --- | --- |
+| 4096x4096 | 36 ms per 1024 rows | 127 ms per 2048 rows |
+| 11008x4096 | 73 ms per 1024 rows | 291 ms per 2048 rows |
+| 4096x11008 | 164 ms per 1024 rows | 156 ms per 2048 rows |
+
+The planner caps those square-ish filters at 1024 and keeps 2048 elsewhere.
+`GGML_NEURON_NO_TILE_HEURISTIC=1` disables the cap.
+
+Each execution worker owns one input and one output staging buffer, so buffers
+are shared across weights instead of being copied per compiled graph. The
+number of slots, and the memory held for staging, follows
+`GGML_NEURON_EXEC_THREADS`. Activations are converted with NEON instructions; a
+2048x2048 tile converts in 1.5 to 4.6 ms depending on direction and thread
+count, against 4.6 and 6.3 ms serial. Conversions are split across
+`GGML_NEURON_IO_THREADS` helpers above one million elements.
+
+Nodes are executed by a dependency aware scheduler with
+`GGML_NEURON_EXEC_THREADS` workers. Independent matrix multiplications of a
+layer, for example query/key/value or gate/up, run at the same time, and the
+MDLA overlaps them. Results are numerically identical to a serial run.
+
+## Compilation and cache
+
+Weights stay in host memory. The first prefill for a weight and bucket converts
+the weight to FP16 or INT8, compiles it, and then frees the temporary buffer.
+Compiled graphs are cached in memory and on disk:
+
+```text
+$GGML_NEURON_CACHE_DIR, $XDG_CACHE_HOME/ggml-neuron, or $HOME/.cache/ggml-neuron
+```
+
+The disk token is a 32 byte hash over the tensor name, shape, bucket, precision,
+tensor type, runtime version, and full weight bytes. The hash runs at several
+GB/s so model load is not dominated by hashing. Tokens from earlier backend
+revisions do not collide, but stale entries stay on disk; remove the cache
+directory after an upgrade to reclaim the space.
+
+Compilation is the slowest part of a cold run. The backend scans the whole
+graph before the first node runs and compiles all filters in parallel with
+`GGML_NEURON_COMPILE_THREADS` workers. `GGML_NEURON_COMPILE_BUDGET_MB` limits
+the temporary memory of the conversions; a filter larger than the budget runs
+alone. The first compilation of a process stays on the calling thread, because
+the runtime initializes global state there and concurrent first compilations
+abort inside the runtime.
+
+With 16 filters of 2048x2048 and a cold cache, the first graph took 7156 ms with
+one compile thread and 2511 ms with six.
+
+## Precision
+
+FP16 is the default and matches the device math best.
+
+INT8 uses per-output-channel symmetric weights and per-tensor signed
+activations:
+
+```sh
+GGML_NEURON_PRECISION=int8 GGML_NEURON_INT8_ACT_SCALE=0.03125 llama-app ...
+```
+
+This runtime rejects per-channel quantization on the output operand, so the
+whole output tile shares one scale. The backend derives that scale from the norm
+of each filter row, which keeps the int8 result inside the accumulator range.
+The earlier formula used the widest single product and saturated by up to two
+orders of magnitude.
+
+Measured against the dequantized reference on MT6899, the relative error is
+3.9% with the default activation scale of 1/32 and 1.1% with 1/128. The
+activation scale has to match the range of the model, so tune
+`GGML_NEURON_INT8_ACT_SCALE` before use.
+
+INT8 is faster on compute bound shapes: 2.9x on a 7B feed forward matrix
+(k=4096, n=11008, 2048 rows) and about 1.1x on 2048x2048. Decode stays on the
+CPU either way, because int8 weights still move twice the bytes of the q4_K
+weights the CPU reads.
+
+The runtime exposes no 4 bit operand type. Its compiler contains int4 weight
+quantization (`AsymInt4`, `SymInt4`, `use-int4-wt`), but that belongs to the
+TFLite delegate flow: the NNAPI extension API has no registered int4 type, and
+`MTKNN_ADAPTER_COMPILER_OPTIONS` does not change the result.
+
+## Environment variables
+
+```text
+GGML_NEURON_LIBRARY            adapter library name or path
+GGML_NEURON_PRECISION          f16 (default) or int8
+GGML_NEURON_INT8_ACT_SCALE     fixed activation scale for int8
+GGML_NEURON_DEVICE             device name substring, default mdla, auto for the default device
+GGML_NEURON_CACHE_DIR          compilation cache directory
+GGML_NEURON_NO_CACHE           disable the compilation cache
+GGML_NEURON_MAX_M              largest compiled bucket, up to 4096, default 4096
+GGML_NEURON_IO_LIMIT_MB        staging buffer size limit, default 64
+GGML_NEURON_COMPILE_THREADS    parallel compilations, default 6
+GGML_NEURON_COMPILE_BUDGET_MB  temporary memory for compilations, default 1024
+GGML_NEURON_IO_THREADS         helpers for activation conversion, default 2
+GGML_NEURON_EXEC_THREADS       concurrent MDLA executions, default 2
+GGML_NEURON_NO_TILE_HEURISTIC  keep the full bucket for square-ish large filters
+GGML_DISABLE_NEURON            disable static registration
+```
+
+## Measured performance
+
+MT6899 (Dimensity 8500), MDLA, FP16 filters, m=2048, warm compilation cache.
+Numbers are the best of several runs because the device clock is noisy.
+
+| workload | old fixed buckets | bucket ladder |
+| --- | --- | --- |
+| 8 filters of 2048x2048 | 786 to 810 ms | 191 to 281 ms |
+| one filter k=4096, n=11008 (7B feed forward) | 581 ms (318 GFLOPS) | 218 ms (847 GFLOPS) |
+
+Compilation of 8 filters of 2048x2048 with a cold cache took 8821 ms with one
+compile thread and 3172 ms with six.
+
+A graph with 14 matrix multiplications over two layers, k=n=2048 and m=2048,
+took 578 ms with one execution thread and 278 ms with two.
+
+## Tests
+
+```sh
+test-backend-ops test -b Neuron -o MUL_MAT -p 'm=100,n=33'
+test-backend-ops test -b Neuron -o MUL_MAT -p 'q4_K.*m=48'
+```
+
+Only 2D cases with at least 16 rows are claimed. The filter must be a constant
+leaf tensor, because it is converted and compiled once. Batched, `MUL_MAT_ID`,
+and matmuls with a computed left operand stay on the CPU.
+
+## Limitations
+
+- The adapter is a Bionic library and must be loaded by a Bionic process. Under
+  a proot-distro with glibc it can crash inside the vendor library while the
+  first compilation starts. Use native Termux for end-to-end runs.
+- INT8 quality depends on the activation scale. The output quantization is per
+  tensor, not per channel.
+- Compiled graphs are kept for the lifetime of the backend, one per filter and
+  bucket. Removing entries needs an eviction policy and is not implemented.

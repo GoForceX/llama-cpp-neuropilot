@@ -38,6 +38,10 @@
 #include "ggml-metal.h"
 #endif
 
+#ifdef GGML_USE_NEURON
+#include "ggml-neuron.h"
+#endif
+
 #ifdef GGML_USE_HRX
 #include "ggml-hrx.h"
 #endif // GGML_USE_HRX
@@ -139,6 +143,13 @@ struct ggml_backend_registry {
         register_backend(ggml_backend_vk_reg());
     } else {
         GGML_LOG_DEBUG("Vulkan backend disabled by GGML_DISABLE_VULKAN environment variable\n");
+    }
+#endif
+#ifdef GGML_USE_NEURON
+    if (getenv("GGML_DISABLE_NEURON") == nullptr) {
+        register_backend(ggml_backend_neuron_reg());
+    } else {
+        GGML_LOG_DEBUG("Neuron backend disabled by GGML_DISABLE_NEURON environment variable\n");
     }
 #endif
 #ifdef GGML_USE_WEBGPU
@@ -590,6 +601,7 @@ void ggml_backend_load_all_from_path(const char * dir_path) {
     ggml_backend_load_best("hip",      silent, dir_path);
     ggml_backend_load_best("hrx",      silent, dir_path);
     ggml_backend_load_best("metal",    silent, dir_path);
+    ggml_backend_load_best("neuron",   silent, dir_path);
     ggml_backend_load_best("rpc",      silent, dir_path);
     ggml_backend_load_best("sycl",     silent, dir_path);
     ggml_backend_load_best("vulkan",   silent, dir_path);
