@@ -544,6 +544,9 @@ struct compiled_op {
     float output_scale = 0.0f;
     size_t input_size = 0;
     size_t output_size = 0;
+    // Bindings survive between executions, so repeated calls with the same staging buffers skip them.
+    void * bound_input[8] = {};
+    void * bound_output[8] = {};
     // The runtime keeps the bias pointer after model creation.
     std::vector<ggml_fp16_t> bias_f16;
     std::vector<int32_t> bias_i32;
@@ -1401,13 +1404,18 @@ static bool run_compiled(neuron_context * ctx, int slot_index, compiled_op * op,
         4, output_dims, f16 ? 0.0f : op->output_scale, 0,
     };
 
-    if (api.execution_set_input(op->execution, 0, &input_type, input, op->input_size) != 0) {
-        GGML_LOG_ERROR("%s: NeuronExecution_setInput failed\n", __func__);
-        return false;
-    }
-    if (api.execution_set_output(op->execution, 0, &output_type, output, op->output_size) != 0) {
-        GGML_LOG_ERROR("%s: NeuronExecution_setOutput failed\n", __func__);
-        return false;
+    const size_t bind_slot = (size_t) slot_index & 7u;
+    if (op->bound_input[bind_slot] != input || op->bound_output[bind_slot] != output) {
+        if (api.execution_set_input(op->execution, 0, &input_type, input, op->input_size) != 0) {
+            GGML_LOG_ERROR("%s: NeuronExecution_setInput failed\n", __func__);
+            return false;
+        }
+        if (api.execution_set_output(op->execution, 0, &output_type, output, op->output_size) != 0) {
+            GGML_LOG_ERROR("%s: NeuronExecution_setOutput failed\n", __func__);
+            return false;
+        }
+        op->bound_input[bind_slot] = input;
+        op->bound_output[bind_slot] = output;
     }
     if (api.execution_compute(op->execution) != 0) {
         GGML_LOG_ERROR("%s: NeuronExecution_compute failed\n", __func__);

@@ -119,6 +119,10 @@ Nodes are executed by a dependency aware scheduler with
 layer, for example query/key/value or gate/up, run at the same time, and the
 MDLA overlaps them. Results are numerically identical to a serial run.
 
+`NeuronExecution` keeps the buffers from `setInput` and `setOutput`, so the
+backend only binds them again when the staging pointer changes. The data is read
+at compute time, so the cached binding stays valid.
+
 ## Compilation and cache
 
 Weights stay in host memory. The first prefill for a weight and bucket converts
@@ -249,14 +253,18 @@ only CPU work left is attention and the output layer.
 
 | test | CPU | Neuron | ratio |
 | --- | --- | --- | --- |
-| pp512 | 86.3 t/s | 79.1 t/s | 0.92 |
-| pp2048 | 32.1 t/s | 48.9 t/s | 1.53 |
-| tg64 | 7.7 t/s | 7.8 t/s | 1.0 |
+| pp512 | 94.9 and 81.9 t/s | 99.0 and 94.8 t/s | 1.04 to 1.16 |
+| pp2048 | 45.2 and 37.0 t/s | 49.5 and 44.7 t/s | 1.10 to 1.21 |
+| tg64 | about equal | | 1.0 |
 
-The turn over sits between 512 and 2048 rows. A graph call carries one or two
-matrix multiplications, and each call costs about 5 ms to bind the buffers plus
-3 ms to convert the activations, which is larger than the MDLA time for a 2048
-by 2048 filter. Longer batches amortize that overhead.
+The pairs are measured back to back. The spread comes from the CPU side: a
+sustained run throttles it by up to 40% while the MDLA clock holds, so the ratio
+depends on the thermal state, not only on the batch size.
+
+A graph call carries one or two matrix multiplications, so the per call setup
+dominates at short batches. Binding the staging buffers on every call cost about
+5 ms per matrix multiplication, which alone was the difference between 0.92 and
+1.10 at 512 rows.
 
 The same test with qwen3.5-4B IQ4_NL does not fit: the FP16 networks need about
 8.7 GB and only 5 to 6 GB are free, so the memory budget leaves part of the
