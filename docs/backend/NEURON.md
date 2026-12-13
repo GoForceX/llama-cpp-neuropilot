@@ -225,6 +225,10 @@ Only 2D cases with at least 16 rows are claimed. The filter must be a constant
 leaf tensor, because it is converted and compiled once. Batched, `MUL_MAT_ID`,
 and matmuls with a computed left operand stay on the CPU.
 
+Filters with more than 32768 columns or more than 32M elements stay on the CPU
+too. The FP16 copy of such a filter alone reaches gigabytes; a 248320 column
+output layer would need 1.27 GB for one graph.
+
 ## Limitations
 
 - The adapter is a Bionic library and must be loaded by a Bionic process. Under

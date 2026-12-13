@@ -37,6 +37,10 @@ constexpr int64_t NEURON_MIN_PREFILL_M = 16;
 // Every execution streams the full filter again, so one large execution beats several small ones even when rows are padded away.
 constexpr int64_t NEURON_M_BUCKETS[] = { 32, 64, 96, 128, 192, 256, 384, 512, 768, 1024, 1536, 2048, 3072, 4096 };
 constexpr int64_t NEURON_MAX_BUCKET = 4096;
+// Very wide or very large filters need a huge FP16 copy and fall outside the
+// MDLA tile limits, so they stay on the CPU.
+constexpr int64_t NEURON_MAX_FILTER_N = 32768;
+constexpr int64_t NEURON_MAX_FILTER_ELEMS = 32ll * 1024 * 1024;
 
 enum class neuron_precision {
     f16,
@@ -1584,6 +1588,9 @@ static bool neuron_supports_op(const ggml_tensor * op) {
     }
     // Filters are converted and compiled once, so they must be constant leaves.
     if (src0->op != GGML_OP_NONE || src0->view_src != nullptr) {
+        return false;
+    }
+    if (src0->ne[1] > NEURON_MAX_FILTER_N || src0->ne[0] * src0->ne[1] > NEURON_MAX_FILTER_ELEMS) {
         return false;
     }
     if (src1->ne[1] < NEURON_MIN_PREFILL_M) {
