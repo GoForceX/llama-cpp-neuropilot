@@ -281,9 +281,14 @@ Only 2D cases with at least 16 rows are claimed. The filter must be a constant
 leaf tensor, because it is converted and compiled once. Batched, `MUL_MAT_ID`,
 and matmuls with a computed left operand stay on the CPU.
 
-Filters with more than 32768 columns or more than 32M elements stay on the CPU
-too. The FP16 copy of such a filter alone reaches gigabytes; a 248320 column
-output layer would need 1.27 GB for one graph.
+Filters with more than 32768 columns or more than 128M elements stay on the CPU
+too. The FP16 copy of such a filter alone reaches gigabytes; the 248320 column
+output layer of a 4B model would need 1.27 GB for one graph.
+
+A 32000 column output layer of a 1B model still fits and runs 7x faster than the
+CPU (124 ms against about 900 ms for 512 rows). Generation only asks for the
+last token, so this shows up in scoring runs that compute every position, like
+`llama-perplexity`: 33 s against 34 s for four chunks of TinyLlama-1.1B.
 
 ## Limitations
 

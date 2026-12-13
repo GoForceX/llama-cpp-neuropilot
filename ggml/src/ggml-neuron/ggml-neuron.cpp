@@ -38,9 +38,10 @@ constexpr int64_t NEURON_MIN_PREFILL_M = 16;
 constexpr int64_t NEURON_M_BUCKETS[] = { 32, 64, 96, 128, 192, 256, 384, 512, 768, 1024, 1536, 2048, 3072, 4096 };
 constexpr int64_t NEURON_MAX_BUCKET = 4096;
 // Very wide or very large filters need a huge FP16 copy and fall outside the
-// MDLA tile limits, so they stay on the CPU.
+// MDLA tile limits, so they stay on the CPU. A 32000 column output layer of a
+// 1B model still fits, the 248320 column one of a 4B model does not.
 constexpr int64_t NEURON_MAX_FILTER_N = 32768;
-constexpr int64_t NEURON_MAX_FILTER_ELEMS = 32ll * 1024 * 1024;
+constexpr int64_t NEURON_MAX_FILTER_ELEMS = 128ll * 1024 * 1024;
 
 enum class neuron_precision {
     f16,
