@@ -290,6 +290,24 @@ CPU (124 ms against about 900 ms for 512 rows). Generation only asks for the
 last token, so this shows up in scoring runs that compute every position, like
 `llama-perplexity`: 33 s against 34 s for four chunks of TinyLlama-1.1B.
 
+## Vendor extension operators
+
+The adapter exports the NNAPI extension entry points
+(`NeuronModel_addOperationExtension`, `NeuronModel_getExtensionOperationType`,
+`NeuronModel_getExtensionOperandType`, `NeuronDevice_getExtensionSupport`), and
+its strings list extension operators such as `MTKEXT_SOFTMAX`,
+`MTKEXT_BATCH_MATMUL` and `MTKEXT_CONV_2D`.
+
+None of them could be reached. `NeuronModel_getExtensionOperationType` answers
+with an error for `MTKEXT_SOFTMAX` and `MTKEXT_BATCH_MATMUL` for every one of the
+9227 identifier shaped strings in the library, used as the extension name, so
+the extension table is either keyed by a name that never appears in the binary
+or only registered by the vendor delegate.
+
+Attention therefore stays on the CPU. That bounds the speedup: the backend owns
+about 40% of a 512 token prefill of TinyLlama-1.1B and the rest is CPU work,
+so an infinitely fast MDLA would still only reach 1.6x.
+
 ## Limitations
 
 - On this device the adapter lives in `/system_ext/lib64`, which is not in the
