@@ -243,6 +243,25 @@ compile thread and 3172 ms with six.
 A graph with 14 matrix multiplications over two layers, k=n=2048 and m=2048,
 took 578 ms with one execution thread and 278 ms with two.
 
+End to end on MT6899 with `llama-bench`, TinyLlama-1.1B Q4_K_M, 8 threads and a
+warm cache. All 22 layers fit the MDLA (1.1 GB of compiled networks), so the
+only CPU work left is attention and the output layer.
+
+| test | CPU | Neuron | ratio |
+| --- | --- | --- | --- |
+| pp512 | 86.3 t/s | 79.1 t/s | 0.92 |
+| pp2048 | 32.1 t/s | 48.9 t/s | 1.53 |
+| tg64 | 7.7 t/s | 7.8 t/s | 1.0 |
+
+The turn over sits between 512 and 2048 rows. A graph call carries one or two
+matrix multiplications, and each call costs about 5 ms to bind the buffers plus
+3 ms to convert the activations, which is larger than the MDLA time for a 2048
+by 2048 filter. Longer batches amortize that overhead.
+
+The same test with qwen3.5-4B IQ4_NL does not fit: the FP16 networks need about
+8.7 GB and only 5 to 6 GB are free, so the memory budget leaves part of the
+model on the CPU and the prompt speed stays below the CPU.
+
 ## Tests
 
 ```sh
