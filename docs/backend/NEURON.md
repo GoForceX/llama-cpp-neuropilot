@@ -231,17 +231,15 @@ output layer would need 1.27 GB for one graph.
 
 ## Limitations
 
-- The adapter is a Bionic library and must be loaded by a Bionic process. Under
-  a proot-distro with glibc it can crash inside the vendor library while the
-  first compilation starts. Use native Termux for end-to-end runs.
 - On this device the adapter lives in `/system_ext/lib64`, which is not in the
-  linker path of every process. Loading it by bare name with that directory in
-  `LD_LIBRARY_PATH` works, while pointing `GGML_NEURON_LIBRARY` at the absolute
-  path crashed inside the adapter during load in a llama.cpp process.
-- In a llama.cpp process the adapter aborts inside `NeuronCompilation_finish`
-  with `map::at` for every model tested, while the same shapes compile from a
-  small harness that calls the backend directly. Until that is resolved there
-  are no end to end numbers for the real device.
+  linker path of every process. Add that directory to `LD_LIBRARY_PATH` and let
+  the backend load the adapter by bare name. Pointing `GGML_NEURON_LIBRARY` at
+  the absolute path crashed inside the adapter during load in a llama.cpp
+  process.
+- In this proot-distro the adapter aborts inside `NeuronCompilation_finish`
+  with `map::at` when the executable lives on the container rootfs (`/root`,
+  `/var/tmp`). The same binary copied to `/tmp` (tmpfs) or to the Termux prefix
+  works, so run the tools from one of those paths.
 - INT8 quality depends on the activation scale. The output quantization is per
   tensor, not per channel.
 - Compiled graphs are kept for the lifetime of the backend, one per filter and
