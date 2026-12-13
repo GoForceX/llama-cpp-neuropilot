@@ -150,6 +150,82 @@ static std::string path_string(const std::filesystem::path & path) {
     }
 }
 
+static int64_t read_mem_available_mb() {
+    FILE * file = std::fopen("/proc/meminfo", "r");
+    if (file == nullptr) {
+        return 0;
+    }
+    char line[256];
+    int64_t kb = 0;
+    while (std::fgets(line, sizeof(line), file) != nullptr) {
+        if (std::sscanf(line, "MemAvailable: %lld kB", (long long *) &kb) == 1) {
+            break;
+        }
+    }
+    std::fclose(file);
+    return kb / 1024;
+}
+
+struct memory_budget {
+    std::mutex mutex;
+    std::unordered_set<const void *> charged;
+    int64_t limit = -2;
+    int64_t used = 0;
+    bool reported = false;
+};
+
+// Compiled networks hold a private copy of every filter, so the process runs out of memory on big models unless the planner knows when to stop claiming layers.
+static int64_t memory_budget_limit() {
+    static std::once_flag once;
+    static int64_t limit = 0;
+    std::call_once(once, [&] {
+        const char * value = std::getenv("GGML_NEURON_MEMORY_BUDGET_MB");
+        if (value != nullptr && value[0] != '\0') {
+            char * end = nullptr;
+            const long long parsed = std::strtoll(value, &end, 10);
+            if (end != value && parsed >= 0) {
+                limit = (int64_t) parsed << 20;
+                return;
+            }
+        }
+        // Compiled networks plus the runtime scratch space cost more than the filter bytes alone, so keep a wide margin for the model and the rest of the system.
+        const int64_t available = read_mem_available_mb();
+        limit = available > 0 ? std::max<int64_t>(available * 3 / 10, 128) << 20 : 0;
+    });
+    return limit;
+}
+
+static size_t compiled_param_bytes() {
+    static const size_t bytes = env_string("GGML_NEURON_PRECISION") == "int8" ? 1 : 2;
+    return bytes;
+}
+
+static bool memory_budget_accept(const ggml_tensor * src0) {
+    static memory_budget budget;
+
+    const int64_t limit = memory_budget_limit();
+    if (limit == 0) {
+        return true;
+    }
+
+    const int64_t bytes = src0->ne[0] * src0->ne[1] * (int64_t) compiled_param_bytes();
+    std::lock_guard<std::mutex> lock(budget.mutex);
+    if (budget.charged.count(src0) != 0) {
+        return true;
+    }
+    if (budget.used + bytes > limit) {
+        if (!budget.reported) {
+            budget.reported = true;
+            GGML_LOG_INFO("%s: memory budget of %" PRId64 " MiB reached, remaining filters stay on the CPU\n",
+                    __func__, limit >> 20);
+        }
+        return false;
+    }
+    budget.charged.insert(src0);
+    budget.used += bytes;
+    return true;
+}
+
 static std::string default_cache_dir() {
     std::string dir = env_string("GGML_NEURON_CACHE_DIR");
     if (!dir.empty()) {
@@ -1240,6 +1316,43 @@ static bool run_compiled(neuron_context * ctx, int slot_index, compiled_op * op,
     }
 
     const int threads = ctx->cfg.io_threads;
+
+    // INT8 needs the activation range of this batch, a fixed scale either clips or wastes most of the int8 range.
+    float dyn_scale = 0.0f;
+    if (!f16) {
+        std::vector<float> partials((size_t) threads, 0.0f);
+        auto scan = [&](int id, int count) {
+            const int64_t begin = rows * id / count;
+            const int64_t end = rows * (id + 1) / count;
+            float amax = 0.0f;
+            for (int64_t row = begin; row < end; row++) {
+                const char * src = (const char *) src1->data + (row_offset + row) * src1->nb[1];
+                if (src1->type == GGML_TYPE_F16) {
+                    const ggml_fp16_t * src16 = (const ggml_fp16_t *) src;
+                    for (int64_t i = 0; i < k; i++) {
+                        amax = std::max(amax, std::fabs(ggml_fp16_to_fp32(src16[i])));
+                    }
+                } else {
+                    const float * src32 = (const float *) src;
+                    for (int64_t i = 0; i < k; i++) {
+                        amax = std::max(amax, std::fabs(src32[i]));
+                    }
+                }
+            }
+            partials[(size_t) id] = amax;
+        };
+        if (rows * k >= (1 << 20)) {
+            ctx->io.run(scan, threads);
+        } else {
+            scan(0, 1);
+        }
+        float amax = 0.0f;
+        for (int i = 0; i < threads; i++) {
+            amax = std::max(amax, partials[(size_t) i]);
+        }
+        dyn_scale = amax > 0.0f ? amax / 127.0f : op->input_scale;
+    }
+
     auto convert_input = [&](int id, int count) {
         const int64_t begin = rows * id / count;
         const int64_t end = rows * (id + 1) / count;
@@ -1254,17 +1367,17 @@ static bool run_compiled(neuron_context * ctx, int slot_index, compiled_op * op,
                 }
             } else {
                 int8_t * dst8 = (int8_t *) tile;
-                const float scale = op->input_scale;
+                const float inv = 1.0f / dyn_scale;
                 if (src1->type == GGML_TYPE_F16) {
                     const ggml_fp16_t * src16 = (const ggml_fp16_t *) src;
                     for (int64_t i = 0; i < k; i++) {
-                        const float q = std::nearbyintf(ggml_fp16_to_fp32(src16[i]) / scale);
+                        const float q = std::nearbyintf(ggml_fp16_to_fp32(src16[i]) * inv);
                         dst8[i] = (int8_t) std::max(-127.0f, std::min(127.0f, q));
                     }
                 } else {
                     const float * src32 = (const float *) src;
                     for (int64_t i = 0; i < k; i++) {
-                        const float q = std::nearbyintf(src32[i] / scale);
+                        const float q = std::nearbyintf(src32[i] * inv);
                         dst8[i] = (int8_t) std::max(-127.0f, std::min(127.0f, q));
                     }
                 }
@@ -1317,11 +1430,13 @@ static bool run_compiled(neuron_context * ctx, int slot_index, compiled_op * op,
             convert_output(0, 1);
         }
     } else {
+        // Undo the extra gain applied when the batch was normalized to the full int8 range.
+        const float out_scale = op->output_scale * dyn_scale / op->input_scale;
         const int8_t * out8 = (const int8_t *) output;
         for (int64_t row = 0; row < rows; row++) {
             float * dst_row = (float *) ((char *) dst->data + (row_offset + row) * dst->nb[1]);
             for (int64_t i = 0; i < n; i++) {
-                dst_row[i] = (float) out8[(size_t) row * n + i] * op->output_scale;
+                dst_row[i] = (float) out8[(size_t) row * n + i] * out_scale;
             }
         }
     }
@@ -1597,6 +1712,9 @@ static bool neuron_supports_op(const ggml_tensor * op) {
         return false;
     }
     if (max_bucket_for(config(), src0->ne[0], src0->ne[1]) == 0) {
+        return false;
+    }
+    if (!memory_budget_accept(src0)) {
         return false;
     }
     if (op->type != GGML_TYPE_F32) {

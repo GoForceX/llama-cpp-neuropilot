@@ -154,19 +154,24 @@ INT8 uses per-output-channel symmetric weights and per-tensor signed
 activations:
 
 ```sh
-GGML_NEURON_PRECISION=int8 GGML_NEURON_INT8_ACT_SCALE=0.03125 llama-app ...
+GGML_NEURON_PRECISION=int8 llama-app ...
 ```
 
 This runtime rejects per-channel quantization on the output operand, so the
 whole output tile shares one scale. The backend derives that scale from the norm
 of each filter row, which keeps the int8 result inside the accumulator range.
-The earlier formula used the widest single product and saturated by up to two
-orders of magnitude.
 
-Measured against the dequantized reference on MT6899, the relative error is
-3.9% with the default activation scale of 1/32 and 1.1% with 1/128. The
-activation scale has to match the range of the model, so tune
-`GGML_NEURON_INT8_ACT_SCALE` before use.
+The activation scale is fixed at compile time, so the backend normalizes every
+batch to the full int8 range before quantizing and divides the gain out of the
+result. Without that step a batch whose range differs from
+`GGML_NEURON_INT8_ACT_SCALE` either clips or uses a few quantization levels:
+the relative error drops from 3.9% to 1.0% on MT6899.
+
+INT8 is still not accurate enough for generation. On MT6899 with
+stories15M-q4_0 and four chunks the perplexity is 145.3 on the CPU, 145.6 with
+FP16 and 1530 with INT8. The output operand alone loses about 1% because the
+accumulator range is covered by 8 bits. Treat INT8 as experimental until there
+is a real quantization pipeline.
 
 INT8 is faster on compute bound shapes: 2.9x on a 7B feed forward matrix
 (k=4096, n=11008, 2048 rows) and about 1.1x on 2048x2048. Decode stays on the
@@ -177,6 +182,29 @@ The runtime exposes no 4 bit operand type. Its compiler contains int4 weight
 quantization (`AsymInt4`, `SymInt4`, `use-int4-wt`), but that belongs to the
 TFLite delegate flow: the NNAPI extension API has no registered int4 type, and
 `MTKNN_ADAPTER_COMPILER_OPTIONS` does not change the result.
+
+## Memory
+
+Every compiled network keeps a private copy of its filter, so a model needs
+about twice its parameter count in bytes as FP16 networks. The planner stops
+claiming filters once the next one would not fit the budget, and the rest of the
+model keeps running on the CPU.
+
+The default budget is 30% of `MemAvailable` at the first graph, which leaves
+room for the model, the runtime scratch space and the rest of the system.
+`GGML_NEURON_MEMORY_BUDGET_MB` overrides it and `0` disables the limit.
+
+On MT6899 with qwen3.5-4B IQ4_NL the budget decides how much of the model can
+run on the MDLA:
+
+| budget | filters compiled | prompt 64 t/s |
+| --- | --- | --- |
+| off | fails at layer 11 | - |
+| 1536 MiB | 1.5 GiB | 14.4 |
+| default (about 1600 MiB) | 1.7 GiB | 18.3 |
+
+Without the limit the compilation of filter 12 runs the process out of memory
+and the whole graph fails.
 
 ## Environment variables
 
@@ -193,6 +221,7 @@ GGML_NEURON_COMPILE_THREADS    parallel compilations, default 6
 GGML_NEURON_COMPILE_BUDGET_MB  temporary memory for compilations, default 1024
 GGML_NEURON_IO_THREADS         helpers for activation conversion, default 2
 GGML_NEURON_EXEC_THREADS       concurrent MDLA executions, default 2
+GGML_NEURON_MEMORY_BUDGET_MB   limit for compiled filters, default 30% of MemAvailable, 0 for no limit
 GGML_NEURON_NO_TILE_HEURISTIC  keep the full bucket for square-ish large filters
 GGML_NEURON_TILE_CAP           bucket cap for those filters, default 1024
 GGML_DISABLE_NEURON            disable static registration
